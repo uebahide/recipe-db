@@ -16,7 +16,7 @@ function toMessage(message: string) {
   return message;
 }
 
-export default function LoginForm() {
+export default function LoginForm({ next = "/" }: { next?: string }) {
   const router = useRouter();
   const [mode, setMode] = useState<Mode>("signin");
   const [email, setEmail] = useState("");
@@ -40,7 +40,12 @@ export default function LoginForm() {
         return;
       }
     } else {
-      const { data, error } = await supabase.auth.signUp({ email, password });
+      const { data, error } = await supabase.auth.signUp({
+        email,
+        password,
+        // メール確認が有効でも、確認後に元のページへ戻れるようにする
+        options: { emailRedirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(next)}` },
+      });
       if (error) {
         setError(toMessage(error.message));
         setBusy(false);
@@ -54,7 +59,7 @@ export default function LoginForm() {
       }
     }
 
-    router.replace("/");
+    router.replace(next);
     router.refresh();
   }
 
