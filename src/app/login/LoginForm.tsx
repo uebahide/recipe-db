@@ -16,7 +16,7 @@ function toMessage(message: string) {
   return message;
 }
 
-export default function LoginForm() {
+export default function LoginForm({ next = "/" }: { next?: string }) {
   const router = useRouter();
   const [mode, setMode] = useState<Mode>("signin");
   const [email, setEmail] = useState("");
@@ -54,7 +54,7 @@ export default function LoginForm() {
       }
     }
 
-    router.replace("/");
+    router.replace(next);
     router.refresh();
   }
 
