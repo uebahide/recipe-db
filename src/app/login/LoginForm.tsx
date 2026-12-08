@@ -40,7 +40,12 @@ export default function LoginForm({ next = "/" }: { next?: string }) {
         return;
       }
     } else {
-      const { data, error } = await supabase.auth.signUp({ email, password });
+      const { data, error } = await supabase.auth.signUp({
+        email,
+        password,
+        // メール確認が有効でも、確認後に元のページへ戻れるようにする
+        options: { emailRedirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(next)}` },
+      });
       if (error) {
         setError(toMessage(error.message));
         setBusy(false);

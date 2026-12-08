@@ -87,6 +87,22 @@ const fail = (s: string) => ({ content: [{ type: "text" as const, text: s }], is
 /** PostgREST の or() フィルタや ilike を壊す文字を取り除く */
 const cleanQuery = (q: string) => q.replace(/[,()*%_\\"]/g, " ").trim();
 
+const PAGE = 1000;
+
+/** PostgREST の1回の取得上限を超えても取りこぼさないよう、ページをめくって集める */
+async function fetchAll<T>(
+  page: (from: number, to: number) => PromiseLike<{ data: unknown[] | null; error: { message: string } | null }>,
+  enough: (rows: T[]) => boolean = () => false,
+): Promise<{ rows: T[] } | { error: string }> {
+  const rows: T[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await page(from, from + PAGE - 1);
+    if (error) return { error: error.message };
+    rows.push(...((data ?? []) as T[]));
+    if (!data || data.length < PAGE || enough(rows)) return { rows };
+  }
+}
+
 export function buildMcpServer(supabase: Db, opts: { userId: string; appUrl: string }) {
   const server = new McpServer(
     { name: "recipe-db", version: "1.0.0" },
@@ -112,7 +128,7 @@ export function buildMcpServer(supabase: Db, opts: { userId: string; appUrl: str
       const title = args.title.trim();
 
       if (!args.allow_duplicate) {
-        const { data: same } = await supabase.from("recipes").select("id, title").ilike("title", cleanQuery(title)).limit(1);
+        const { data: same } = await supabase.from("recipes").select("id, title").eq("title", title).limit(1);
         if (same && same.length > 0) {
           return text(
             `「${same[0].title}」はすでに登録されています（id: ${same[0].id}, ${recipeUrl(same[0].id)}）。` +
@@ -206,33 +222,50 @@ export function buildMcpServer(supabase: Db, opts: { userId: string; appUrl: str
       annotations: { readOnlyHint: true },
     },
     async (args) => {
-      let q = supabase.from("recipes").select("*").order("updated_at", { ascending: false });
-      if (args.category) q = q.eq("category", args.category);
-      if (args.cuisine) q = q.eq("cuisine", args.cuisine);
-      if (args.season) q = q.contains("seasons", [args.season]);
-      if (args.weather) q = q.contains("weathers", [args.weather]);
-      if (args.situation) q = q.contains("situations", [args.situation]);
-      if (args.favorite_only) q = q.eq("is_favorite", true);
-
       const kw = args.query ? cleanQuery(args.query) : "";
-      if (kw) {
-        const { data: hits } = await supabase.from("ingredients").select("recipe_id").ilike("name", `%${kw}%`).limit(200);
-        const ids = [...new Set((hits ?? []).map((h) => h.recipe_id as string))];
-        const ors = [`title.ilike.%${kw}%`, `description.ilike.%${kw}%`];
-        if (ids.length) ors.push(`id.in.(${ids.join(",")})`);
-        q = q.or(ors.join(","));
-      }
 
-      const { data, error } = await q.limit(args.max_total_min ? 500 : args.limit);
-      if (error) return fail(`検索できませんでした: ${error.message}`);
-      let recipes = (data ?? []) as Recipe[];
-      if (args.max_total_min) {
-        const max = args.max_total_min;
-        recipes = recipes.filter((r) => {
-          const t = totalMinutes(r);
-          return t !== null && t <= max;
-        });
+      // キーワードは「料理名・説明」と「材料名」の2本の検索に分け、あとで合わせる（材料が何件当たっても取りこぼさない）
+      const base = (by: "text" | "ingredient" | "none") => {
+        let q =
+          by === "ingredient"
+            ? supabase.from("recipes").select("*, ingredients!inner(name)").ilike("ingredients.name", `%${kw}%`)
+            : supabase.from("recipes").select("*");
+        if (by === "text") q = q.or(`title.ilike.%${kw}%,description.ilike.%${kw}%`);
+        if (args.category) q = q.eq("category", args.category);
+        if (args.cuisine) q = q.eq("cuisine", args.cuisine);
+        if (args.season) q = q.contains("seasons", [args.season]);
+        if (args.weather) q = q.contains("weathers", [args.weather]);
+        if (args.situation) q = q.contains("situations", [args.situation]);
+        if (args.favorite_only) q = q.eq("is_favorite", true);
+        return q.order("updated_at", { ascending: false }).order("id");
+      };
+      const modes = kw ? (["text", "ingredient"] as const) : (["none"] as const);
+
+      const max = args.max_total_min;
+      const fits = (r: Recipe) => {
+        if (!max) return true;
+        const t = totalMinutes(r);
+        return t !== null && t <= max;
+      };
+
+      const results = await Promise.all(
+        modes.map((m) =>
+          max
+            ? // 合計時間は DB で絞り込めないので、条件に合うものが上限まで集まるまでページをめくる
+              fetchAll<Recipe>((from, to) => base(m).range(from, to), (rows) => rows.filter(fits).length >= args.limit)
+            : base(m)
+                .limit(args.limit)
+                .then(({ data, error }) => (error ? { error: error.message } : { rows: (data ?? []) as Recipe[] })),
+        ),
+      );
+      const failed = results.find((r): r is { error: string } => "error" in r);
+      if (failed) return fail(`検索できませんでした: ${failed.error}`);
+
+      const byId = new Map<string, Recipe>();
+      for (const r of results.flatMap((x) => ("rows" in x && x.rows ? x.rows : []))) {
+        if (fits(r) && !byId.has(r.id)) byId.set(r.id, r);
       }
+      let recipes = [...byId.values()].sort((x, y) => (x.updated_at < y.updated_at ? 1 : x.updated_at > y.updated_at ? -1 : 0));
       recipes = recipes.slice(0, args.limit);
       if (recipes.length === 0) return text("条件に合うレシピは見つかりませんでした。");
 
